@@ -11,8 +11,10 @@ try:
 except Exception:
     repair_json = None
 
-APP_VERSION = "v5_delivery_prefix_validation"
+APP_VERSION = "v6_shift_date_and_23_rows"
 ALLOWED_DELIVERY_PREFIXES = ("494", "334", "434", "404", "344")
+ALLOWED_SMENY = ("MATI", "VEVERKOVÁ")
+EXPECTED_ROWS_PER_IMAGE = 23
 
 st.set_page_config(page_title="Výkaz balení → Excel", layout="wide")
 st.title("Výkaz balení → Excel přes Azure AI Foundry Responses API")
@@ -20,17 +22,17 @@ st.caption(f"{APP_VERSION}: bez temperature, json-repair, a automatický retry p
 
 SYSTEM_PROMPT = """Jsi extrakční systém. Tvůj výstup MUSÍ být pouze jeden validní JSON objekt.
 Žádný markdown, žádné komentáře, žádný text před ani za JSONem.
-Čti český skladový formulář VÝKAZ BALENÍ.
+Čti český skladový formulář VÝKAZ BALENÍ. V tabulce je typicky 23 řádků; vrať všechny řádky 1 až 23, pokud nejsou úplně prázdné.
 Časy převáděj do HH:MM. Příklady: 13⁵⁰ = 13:50, 14⁰⁵ = 14:05.
-SAP zakázka / delivery má vždy přesně 10 číslic a začíná pouze jedním z prefixů: 494, 334, 434, 404, 344.
+SAP zakázka / delivery má vždy přesně 10 číslic a začíná pouze jedním z prefixů: 494, 334, 434, 404, 344. Směna je pouze MATI nebo VEVERKOVÁ. Rok u data je vždy 2026.
 Pokud si nejsi jistý, nastav needs_review=true a napiš krátký důvod.
 Ve string hodnotách nepoužívej neupravené uvozovky; pokud jsou ve zdroji uvozovky, vynech je.
 Podpis TL ignoruj."""
 
 USER_PROMPT = """Vrať pouze validní JSON přesně v tomto tvaru:
 {
-  "datum": "",
-  "smena": "",
+  "datum": "DD.MM.2026",
+  "smena": "MATI nebo VEVERKOVÁ",
   "zona": "",
   "document_confidence": "high",
   "rows": [
@@ -49,10 +51,12 @@ USER_PROMPT = """Vrať pouze validní JSON přesně v tomto tvaru:
 }
 
 Pravidla:
-- Prázdné řádky nevracej.
+- Tabulka má typicky 23 řádků. Projdi celou fotografii od řádku 1 do řádku 23; neukončuj extrakci po prvních několika řádcích. Prázdné řádky nevracej, ale pokud obsahují aspoň jeden údaj, vrať je.
 - SAP / delivery musí být přesně 10 číslic a musí začínat prefixem 494, 334, 434, 404 nebo 344.
 - START a KONEC musí být HH:MM.
 - Pokud je údaj nejistý, needs_review=true.
+- Směna musí být normalizovaná na MATI nebo VEVERKOVÁ.
+- Rok v datumu musí být 2026; pokud je na formuláři jen den a měsíc, doplň rok 2026.
 - JSON musí jít zpracovat funkcí json.loads v Pythonu.
 - Všechny klíče i textové hodnoty musí být v dvojitých uvozovkách.
 - V textových hodnotách nesmí být neescapované dvojité uvozovky.
@@ -150,6 +154,41 @@ def mins(t):
     if not valid_time(t): return None
     h,m=map(int,t.split(':')); return h*60+m
 
+
+def normalize_smena(v):
+    s=str(v or '').strip().upper()
+    s=s.replace('Á','A').replace('É','E').replace('Í','I').replace('Ý','Y').replace('Ě','E').replace('Š','S').replace('Č','C').replace('Ř','R').replace('Ž','Z').replace('Ů','U').replace('Ú','U')
+    if 'VEVER' in s:
+        return 'VEVERKOVÁ'
+    if 'MAT' in s:
+        return 'MATI'
+    return str(v or '').strip().upper()
+
+def normalize_date_2026(v):
+    s=str(v or '').strip()
+    s=s.replace('/', '.').replace('-', '.')
+    nums=re.findall(r'\d+', s)
+    if not nums:
+        return s
+    # If model returns YYYY.MM.DD
+    if len(nums)>=3 and len(nums[0])==4:
+        return f"{int(nums[2]):02d}.{int(nums[1]):02d}.2026"
+    # DD.MM.YY or DD.MM.YYYY or DD.MM
+    if len(nums)>=2:
+        d=int(nums[0]); m=int(nums[1])
+        return f"{d:02d}.{m:02d}.2026"
+    return s
+
+def validate_header(datum, smena):
+    reasons=[]
+    nd=normalize_date_2026(datum)
+    ns=normalize_smena(smena)
+    if ns not in ALLOWED_SMENY:
+        reasons.append('směna musí být MATI nebo VEVERKOVÁ')
+    if not re.match(r'^\d{2}\.\d{2}\.2026$', nd):
+        reasons.append('datum musí být ve formátu DD.MM.2026 a rok musí být 2026')
+    return nd, ns, reasons
+
 def validate(row):
     reasons=[]
     sap=re.sub(r'\D','',str(row.get('zakazka_sap','')))
@@ -228,10 +267,15 @@ if st.button('Spustit extrakci', type='primary'):
         try:
             result, raw, method=analyze(client, model, fname, b, detail, max_side)
             if show_raw: raw_rows.append({'soubor': fname, 'parse_method': method, 'raw_response': raw})
-            for row in result.get('rows',[]) or []:
+            datum_norm, smena_norm, header_reasons = validate_header(result.get('datum',''), result.get('smena',''))
+            extracted_rows = result.get('rows',[]) or []
+            if len(extracted_rows) < EXPECTED_ROWS_PER_IMAGE:
+                header_reasons.append(f'model vrátil pouze {len(extracted_rows)} řádků z očekávaných 23; zkontrolovat chybějící řádky')
+            for row in extracted_rows:
                 sap,start,konec,reasons=validate(row)
+                reasons = sorted(set(list(reasons) + list(header_reasons)))
                 rows.append({
-                    'soubor':fname,'datum':str(result.get('datum','')).strip(),'smena':str(result.get('smena','')).strip().upper(),'zona':str(result.get('zona','')).strip().upper(),
+                    'soubor':fname,'datum':datum_norm,'smena':smena_norm,'zona':str(result.get('zona','')).strip().upper(),
                     'radek':row.get('radek',''),'zakazka_sap':sap,'zakaznik':str(row.get('zakaznik','')).strip().upper(),'balic':str(row.get('balic','')).strip().upper(),'start':start,'konec':konec,
                     'confidence':row.get('confidence',''),'document_confidence':result.get('document_confidence',''),
                     'kontrola':'ZKONTROLOVAT' if reasons or row.get('needs_review') else 'OK','duvod_kontroly':'; '.join(reasons),'model_reason':row.get('reason',''), 'parse_method': method
