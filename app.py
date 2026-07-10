@@ -1,7 +1,7 @@
-
 import base64, io, json, re, time, zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import httpx
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps
@@ -12,14 +12,14 @@ try:
 except Exception:
     repair_json = None
 
-APP_VERSION = "v8_batch_eta_partial_download"
+APP_VERSION = "v9_fast_client_reuse_reasoning_autobatch"
 ALLOWED_DELIVERY_PREFIXES = ("494", "334", "434", "404", "344")
 ALLOWED_SMENY = ("MATI", "VEVERKOVÁ")
 EXPECTED_ROWS_PER_IMAGE = 23
 
 st.set_page_config(page_title="Výkaz balení → Excel", layout="wide")
 st.title("Výkaz balení → Excel přes Azure AI Foundry Responses API")
-st.caption(f"{APP_VERSION}: bez temperature, json-repair, a automatický retry pro opravu rozbitého JSONu")
+st.caption(f"{APP_VERSION}: sdílený HTTP klient, nižší reasoning effort pro gpt-5, automatické zpracování dávek")
 
 SYSTEM_PROMPT = """Jsi extrakční systém. Tvůj výstup MUSÍ být pouze jeden validní JSON objekt.
 Žádný markdown, žádné komentáře, žádný text před ani za JSONem.
@@ -120,17 +120,20 @@ def parse_json_robust(txt):
                 raise ValueError(f'JSON parse selhal: {first_error}; json-repair selhal: {repair_error}. Ukázka: {candidate[:1200]}')
         raise ValueError(f'JSON není validní a json-repair není nainstalovaný: {first_error}. Ukázka: {candidate[:1200]}')
 
-def parse_with_model_repair(client, model, raw_text):
-    # 1) local parse/repair
+def parse_with_model_repair(client, model, raw_text, reasoning_effort=None):
+    # 1) local parse/repair (rychlé, bez API volání)
     try:
         return parse_json_robust(raw_text)
     except Exception as local_error:
-        # 2) model-assisted repair, no temperature
-        repair_resp = client.responses.create(
+        # 2) model-assisted repair, jen pokud lokální oprava selže
+        kwargs = dict(
             model=model,
             input=[{"role":"user","content":[{"type":"input_text","text":REPAIR_PROMPT + "\n" + raw_text[:12000]}]}],
-            max_output_tokens=5000
+            max_output_tokens=5000,
         )
+        if reasoning_effort:
+            kwargs["reasoning"] = {"effort": reasoning_effort}
+        repair_resp = client.responses.create(**kwargs)
         repaired_text=response_text(repair_resp)
         parsed, method=parse_json_robust(repaired_text)
         return parsed, 'opraveno druhým voláním modelu po chybě: ' + str(local_error)[:200]
@@ -205,9 +208,9 @@ def validate(row):
     if row.get('needs_review') and str(row.get('reason','')).strip(): reasons.append(str(row.get('reason')).strip())
     return sap,start,konec,sorted(set(reasons))
 
-def analyze(client, model, fname, b, detail, max_side):
+def analyze(client, model, fname, b, detail, max_side, max_output_tokens, reasoning_effort):
     url=img_data_url(b, max_side=max_side)
-    resp=client.responses.create(
+    kwargs = dict(
         model=model,
         input=[
             {"role":"system","content":[{"type":"input_text","text":SYSTEM_PROMPT}]},
@@ -216,10 +219,13 @@ def analyze(client, model, fname, b, detail, max_side):
                 {"type":"input_image","image_url":url,"detail":detail}
             ]}
         ],
-        max_output_tokens=5000
+        max_output_tokens=max_output_tokens,
     )
+    if reasoning_effort:
+        kwargs["reasoning"] = {"effort": reasoning_effort}
+    resp=client.responses.create(**kwargs)
     raw=response_text(resp)
-    parsed, method=parse_with_model_repair(client, model, raw)
+    parsed, method=parse_with_model_repair(client, model, raw, reasoning_effort=reasoning_effort)
     return parsed, raw, method
 
 def format_excel(writer):
@@ -240,20 +246,48 @@ def format_excel(writer):
                     ws.cell(r,idx['kontrola']).fill=red
                 elif status=='OK': ws.cell(r,idx['kontrola']).fill=green
 
+@st.cache_resource(show_spinner=False)
+def get_client(endpoint: str, api_key: str, max_workers: int):
+    """
+    Jeden sdílený OpenAI klient s vlastním connection poolem (keep-alive),
+    znovupoužitý pro všechny requesty a všechna vlákna v rámci session.
+    Dřív se pro KAŽDÝ obrázek vytvářel úplně nový klient/HTTP spojení (nové TLS
+    handshake atd.), což při paralelním zpracování zbytečně brzdilo propustnost.
+    """
+    http_client = httpx.Client(
+        limits=httpx.Limits(
+            max_connections=max(10, max_workers * 3),
+            max_keepalive_connections=max(10, max_workers * 3),
+        ),
+        timeout=httpx.Timeout(180.0, connect=15.0),
+    )
+    return OpenAI(base_url=endpoint.rstrip('/'), api_key=api_key, http_client=http_client)
+
 st.sidebar.header('Azure AI Foundry / OpenAI v1')
 endpoint=st.sidebar.text_input('Endpoint / base_url', placeholder='https://...services.ai.azure.com/openai/v1')
 api_key=st.sidebar.text_input('API key', type='password')
 model=st.sidebar.text_input('Deployment / model name', value='gpt-5-mini')
 st.sidebar.caption('U tohoto endpointu se API version ani temperature nezadává.')
-st.sidebar.header('Zpracování')
-detail=st.sidebar.selectbox('Detail obrázku', ['high','auto','low'], index=0)
-max_side=st.sidebar.slider('Max. delší strana obrázku', 1200, 3000, 2200, 100)
+
+st.sidebar.header('Rychlost / výkon')
+detail=st.sidebar.selectbox('Detail obrázku', ['high','auto','low'], index=0, help='"low" je výrazně rychlejší a levnější, ale model vidí obrázek v menším rozlišení – riziko horší přesnosti u malého písma.')
+max_side=st.sidebar.slider('Max. delší strana obrázku', 1200, 3000, 2200, 100, help='Menší hodnota = menší payload = rychlejší nahrání a zpracování obrázku.')
+max_workers=st.sidebar.slider('Paralelní zpracování - počet souběžných fotek', 1, 20, 6, help='Vyšší hodnota zrychlí běh. Díky sdílenému HTTP klientu s keep-alive teď lze bezpečně jít výš než dřív; sleduj ale rate limit v Azure.')
+default_is_gpt5 = ('gpt-5' in model.lower()) or ('gpt5' in model.lower())
+supports_reasoning = st.sidebar.checkbox('Model podporuje "reasoning effort" (gpt-5 řada)', value=default_is_gpt5, help='gpt-5 modely defaultně "přemýšlí" i u jednoduché extrakce, což stojí čas i tokeny navíc. Pro tuto úlohu to obvykle není potřeba.')
+reasoning_effort=None
+if supports_reasoning:
+    reasoning_effort = st.sidebar.selectbox('Reasoning effort', ['minimal','low','medium','high'], index=0, help='Nižší effort = citelně rychlejší a levnější odpověď. Pro strukturovanou extrakci z formuláře obvykle stačí "minimal".')
+max_output_tokens = st.sidebar.number_input('Max. output tokenů', min_value=1000, max_value=16000, value=6000, step=500, help='Když je limit moc nízký, model odpověď utne uprostřed JSONu → to vyvolá pomalé druhé "opravné" volání API. Vyšší limit tomu předchází.')
+
+st.sidebar.header('Dávkování')
 limit=st.sidebar.number_input('Limit souborů pro test', min_value=0, value=1)
-max_workers=st.sidebar.slider('Paralelní zpracování - počet souběžných fotek', 1, 10, 4, help='Vyšší hodnota zrychlí běh, ale může narazit na rate limit v Azure. Začni 3-4.')
-batch_size=st.sidebar.slider('Velikost dávky před možností stažení / pauzy', 1, 50, 10, help='Aplikace zpracuje vždy tuto dávku a potom umožní stáhnout průběžný XLSX nebo pokračovat.')
+batch_size=st.sidebar.slider('Velikost dávky (jen pro ruční režim)', 1, 50, 10, help='Používá se pouze pokud je vypnuté "automatické zpracování všeho".')
+auto_continue = st.sidebar.checkbox('Zpracovat všechny zbývající soubory najednou', value=True, help='Zapnuto (doporučeno): jedno kliknutí na "Zpracovat další dávku" zpracuje rovnou všechno, co zbývá, bez dalšího proklikávání – s živým progresem. Vypni, pokud chceš dělat pauzy po menších dávkách a stahovat průběžný XLSX mezi nimi.')
 show_raw=st.sidebar.checkbox('Uložit raw odpověď modelu do Excelu', value=False)
 
 st.write(f"**Verze aplikace:** `{APP_VERSION}`")
+st.info('Zpracování běží po dávkách. S "automatickým zpracováním" (viz sidebar) se jedním kliknutím zpracují všechny zbývající soubory najednou; jinak se zpracovává dávka po dávce s možností stáhnout průběžný XLSX mezi nimi.')
 
 
 def build_excel_bytes(df, errors, raw_rows, meta):
@@ -290,12 +324,11 @@ def format_duration(seconds):
         return f"{m}m {s}s"
     return f"{s}s"
 
-def process_one_file(item, endpoint, api_key, model, detail, max_side, show_raw):
+def process_one_file(item, client, model, detail, max_side, show_raw, max_output_tokens, reasoning_effort):
     fname, b = item
-    local_client = OpenAI(base_url=endpoint.rstrip('/'), api_key=api_key)
     local_rows=[]; local_errors=[]; local_raw=[]
     try:
-        result, raw, method = analyze(local_client, model, fname, b, detail, max_side)
+        result, raw, method = analyze(client, model, fname, b, detail, max_side, max_output_tokens, reasoning_effort)
         if show_raw:
             local_raw.append({'soubor': fname, 'parse_method': method, 'raw_response': raw})
         datum_norm, smena_norm, header_reasons = validate_header(result.get('datum',''), result.get('smena',''))
@@ -315,9 +348,6 @@ def process_one_file(item, endpoint, api_key, model, detail, max_side, show_raw)
         local_errors.append({'soubor':fname,'chyba':str(e)})
         local_rows.append({'soubor':fname,'kontrola':'ZKONTROLOVAT','duvod_kontroly':'API/JSON chyba: '+str(e)})
     return fname, local_rows, local_errors, local_raw
-
-st.write(f"**Verze aplikace:** `{APP_VERSION}`")
-st.info('Nově: aplikace zpracovává po dávkách. Po každé dávce můžeš stáhnout průběžný XLSX nebo pokračovat. Během běhu se zobrazuje uplynulý čas a orientační ETA.')
 
 uploads=st.file_uploader('Nahraj ZIP nebo obrázky', type=['zip','jpg','jpeg','png','webp','bmp','tif','tiff'], accept_multiple_files=True)
 
@@ -348,7 +378,7 @@ col_a, col_b, col_c = st.columns(3)
 with col_a:
     start_job = st.button('Nový běh / resetovat a připravit soubory', type='primary')
 with col_b:
-    process_batch_btn = st.button('Zpracovat další dávku')
+    process_batch_btn = st.button('Zpracovat další dávku' if not auto_continue else 'Zpracovat vše')
 with col_c:
     reset_btn = st.button('Vymazat průběžné výsledky')
 
@@ -376,7 +406,7 @@ if start_job:
     st.session_state.job_endpoint=endpoint
     st.session_state.job_model=model
     st.session_state.job_done=False
-    st.success(f'Běh připraven: {len(candidate_files)} souborů. Klikni na „Zpracovat další dávku“.')
+    st.success(f'Běh připraven: {len(candidate_files)} souborů. Klikni na „{"Zpracovat vše" if auto_continue else "Zpracovat další dávku"}“.')
 
 # Display current progress and partial download
 files=st.session_state.job_files
@@ -409,21 +439,28 @@ if process_batch_btn:
         st.session_state.job_started_at=time.time()
 
     start_idx=st.session_state.job_index
-    end_idx=min(start_idx+int(batch_size), len(st.session_state.job_files))
-    batch=st.session_state.job_files[start_idx:end_idx]
-    if not batch:
+    # Pokud je zapnuté automatické zpracování, vezmeme rovnou VŠECHNY zbývající
+    # soubory najednou - paralelismus je i tak omezený hodnotou max_workers,
+    # takže to jen odstraní nutnost opakovaně klikat na tlačítko po každé dávce.
+    end_idx = total if auto_continue else min(start_idx+int(batch_size), len(st.session_state.job_files))
+    chunk = st.session_state.job_files[start_idx:end_idx]
+    if not chunk:
         st.success('Všechny soubory už jsou zpracované.')
         st.session_state.job_done=True
         st.stop()
 
+    client = get_client(endpoint, api_key, int(max_workers))
+
     prog=st.progress(start_idx/max(1,total))
     status=st.empty()
-    batch_completed=0
     batch_started=time.time()
-    status.write(f'Zpracovávám dávku {start_idx+1} až {end_idx} z {total}; paralelně: {max_workers}')
+    status.write(f'Zpracovávám {start_idx+1} až {end_idx} z {total}; paralelně: {max_workers}')
 
     with ThreadPoolExecutor(max_workers=int(max_workers)) as executor:
-        future_map={executor.submit(process_one_file, item, endpoint, api_key, model, detail, max_side, show_raw): item[0] for item in batch}
+        future_map={
+            executor.submit(process_one_file, item, client, model, detail, max_side, show_raw, int(max_output_tokens), reasoning_effort): item[0]
+            for item in chunk
+        }
         for fut in as_completed(future_map):
             fname=future_map[fut]
             try:
@@ -435,7 +472,6 @@ if process_batch_btn:
                 st.session_state.job_errors.append({'soubor': fname, 'chyba': str(e)})
                 st.session_state.job_rows.append({'soubor': fname, 'kontrola': 'ZKONTROLOVAT', 'duvod_kontroly': 'Neočekávaná chyba threadu: '+str(e)})
 
-            batch_completed += 1
             st.session_state.job_index += 1
             done=st.session_state.job_index
             elapsed=time.time()-st.session_state.job_started_at
