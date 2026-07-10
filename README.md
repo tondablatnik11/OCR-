@@ -1,58 +1,46 @@
-# Streamlit aplikace: Výkaz balení → Excel
+# Výkaz balení → Excel přes Azure OpenAI Vision
 
-Aplikace vezme ZIP nebo více fotografií formuláře „VÝKAZ BALENÍ“, vyřízne buňky podle stejné šablony a vytvoří jeden Excel.
+Tato Streamlit aplikace zpracuje ZIP nebo jednotlivé fotografie formuláře „VÝKAZ BALENÍ“ pomocí Azure OpenAI vision modelu a vytvoří jeden XLSX.
 
-## Nově: označení nejistých řádků
+## Co potřebuješ v Azure
 
-Aplikace označí řádky, kde OCR není jisté nebo kde hodnota nesedí pravidlům:
+1. Azure OpenAI resource.
+2. Nasazený vision-capable model, například GPT-4o / GPT-4o mini / GPT-4.1 mini podle dostupnosti ve tvém regionu.
+3. Endpoint, API key a název deploymentu.
 
-- nízká jistota celé řádky,
-- nízká jistota konkrétní buňky,
-- chybějící SAP, zákazník, START nebo KONEC,
-- SAP nemá délku 9 až 12 číslic,
-- START/KONEC nemá formát `HH:MM`,
-- KONEC je dříve než START.
+## Streamlit Cloud / lokálně
 
-Ve výsledném Excelu:
+Použij soubory:
 
-- žlutý řádek = řádek ke kontrole,
-- červená buňka = konkrétní podezřelá hodnota,
-- list `ke_kontrole` obsahuje pouze problematické řádky,
-- sloupec `duvod_kontroly` vysvětluje proč byl řádek označen.
+- `app.py`
+- `requirements.txt`
+- `runtime.txt`
 
-## Instalace
-
-Doporučeno Python 3.10 nebo 3.11.
+Spuštění lokálně:
 
 ```bash
-python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# Linux/Mac:
-source .venv/bin/activate
-
 pip install -r requirements.txt
-```
-
-## Spuštění
-
-```bash
 streamlit run app.py
 ```
 
 ## Doporučený postup
 
-1. Nahraj nejdřív 3 až 5 fotek.
-2. Klikni na „Spustit zpracování“.
-3. Zkontroluj náhled narovnání a Excel.
-4. Pokud buňky nesedí, uprav v levém panelu souřadnice tabulky.
-5. Nastav toleranci:
-   - `Minimální jistota celého řádku`,
-   - `Minimální jistota jednotlivé buňky`.
-6. Až bude výsledek sedět, nahraj ZIP se všemi fotografiemi.
+1. Nejdřív nahraj 1 až 3 fotky.
+2. Zadej Azure OpenAI endpoint, API key, deployment name.
+3. Spusť extrakci.
+4. Zkontroluj Excel.
+5. Teprve potom nahraj ZIP se všemi 180 fotografiemi.
 
-## Poznámky
+## Validace
 
-- OCR rukopisu nebude 100%.
-- Označení je záměrně spíše opatrné, aby se podezřelé řádky neztratily.
-- Podpis je standardně ignorovaný.
+Aplikace automaticky označí řádky jako `ZKONTROLOVAT`, pokud:
+
+- SAP zakázka nemá přesně 10 číslic,
+- chybí zákazník,
+- START/KONEC není ve formátu HH:MM,
+- KONEC je dříve než START,
+- model sám označí řádek jako nejistý.
+
+## Bezpečnost
+
+API klíč se zadává do UI jako password pole a neukládá se do souboru. Pokud aplikaci nasadíš veřejně, nastav přístup jen pro oprávněné uživatele.
