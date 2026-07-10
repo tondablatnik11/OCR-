@@ -13,10 +13,10 @@ from openpyxl.styles import PatternFill, Font, Alignment
 
 st.set_page_config(page_title="Výkaz balení OCR", layout="wide")
 st.title("Výkaz balení → Excel")
-st.caption("Dávkové zpracování fotografií stejné šablony formuláře do XLSX. Nejisté řádky a buňky jsou označené.")
+st.caption("Dávkové zpracování fotografií formuláře. SAP zakázka je validovaná jako přesně 10 číslic.")
 
 # -----------------------------
-# OCR backends
+# OCR engines
 # -----------------------------
 @st.cache_resource(show_spinner="Načítám EasyOCR model...")
 def load_easyocr(langs, gpu):
@@ -25,18 +25,28 @@ def load_easyocr(langs, gpu):
 
 @st.cache_resource(show_spinner="Načítám PaddleOCR model...")
 def load_paddle(lang, use_gpu):
-    from paddleocr import PaddleOCR
-    return PaddleOCR(use_angle_cls=True, lang=lang, use_gpu=use_gpu, show_log=False)
+    try:
+        from paddleocr import PaddleOCR
+    except ModuleNotFoundError:
+        st.error(
+            "PaddleOCR není nainstalovaný. Na Streamlit Cloud použij EasyOCR, "
+            "nebo lokálně nainstaluj paddleocr + paddlepaddle."
+        )
+        st.stop()
+    try:
+        return PaddleOCR(use_angle_cls=True, lang=lang, use_gpu=use_gpu, show_log=False)
+    except TypeError:
+        return PaddleOCR(use_angle_cls=True, lang=lang, use_gpu=use_gpu)
 
-
+# -----------------------------
+# Image helpers
+# -----------------------------
 def pil_to_cv(img: Image.Image) -> np.ndarray:
     arr = np.array(img.convert("RGB"))
     return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
 
-
 def cv_to_pil(img: np.ndarray) -> Image.Image:
     return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-
 
 def order_points(pts):
     rect = np.zeros((4, 2), dtype="float32")
@@ -48,16 +58,13 @@ def order_points(pts):
     rect[3] = pts[np.argmax(diff)]
     return rect
 
-
 def four_point_transform(image, pts, out_w=1400, out_h=2000):
     rect = order_points(pts)
     dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype="float32")
     M = cv2.getPerspectiveTransform(rect, dst)
     return cv2.warpPerspective(image, M, (out_w, out_h))
 
-
 def auto_warp_document(img_bgr):
-    """Try to find the paper contour and warp it. If it fails, return resized original."""
     orig = img_bgr.copy()
     h, w = img_bgr.shape[:2]
     scale = 1000.0 / max(h, w)
@@ -66,25 +73,19 @@ def auto_warp_document(img_bgr):
     gray = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(gray, 40, 120)
     edges = cv2.dilate(edges, None, iterations=1)
-
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
-
     for c in contours:
         peri = cv2.arcLength(c, True)
         approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-        area = cv2.contourArea(approx)
-        if len(approx) == 4 and area > 0.25 * small.shape[0] * small.shape[1]:
+        if len(approx) == 4 and cv2.contourArea(approx) > 0.25 * small.shape[0] * small.shape[1]:
             pts = approx.reshape(4, 2).astype("float32") / scale
             return four_point_transform(orig, pts)
-
     return cv2.resize(orig, (1400, 2000))
-
 
 def abs_box(norm_box, w, h):
     x1, y1, x2, y2 = norm_box
     return int(x1*w), int(y1*h), int(x2*w), int(y2*h)
-
 
 def crop_norm(img, box, pad=0):
     h, w = img.shape[:2]
@@ -92,7 +93,6 @@ def crop_norm(img, box, pad=0):
     x1 = max(0, x1-pad); y1 = max(0, y1-pad)
     x2 = min(w, x2+pad); y2 = min(h, y2+pad)
     return img[y1:y2, x1:x2]
-
 
 def prep_cell(cell_bgr, upscale=2):
     if cell_bgr.size == 0:
@@ -103,7 +103,9 @@ def prep_cell(cell_bgr, upscale=2):
     gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
-
+# -----------------------------
+# OCR helpers
+# -----------------------------
 def ocr_easy(reader, image_bgr, allowlist=None):
     if image_bgr.size == 0:
         return "", 0.0
@@ -121,7 +123,6 @@ def ocr_easy(reader, image_bgr, allowlist=None):
     confs = [float(r[2]) for r in result]
     return " ".join(texts).strip(), float(np.mean(confs))
 
-
 def ocr_paddle(reader, image_bgr, allowlist=None):
     if image_bgr.size == 0:
         return "", 0.0
@@ -133,14 +134,12 @@ def ocr_paddle(reader, image_bgr, allowlist=None):
         return "", 0.0
     texts, confs = [], []
     for item in result[0]:
-        txt, conf = item[1][0], item[1][1]
-        texts.append(txt)
-        confs.append(float(conf))
+        texts.append(item[1][0])
+        confs.append(float(item[1][1]))
     txt = " ".join(texts).strip()
     if allowlist:
         txt = "".join(ch for ch in txt if ch in allowlist or ch.isspace())
     return txt, float(np.mean(confs)) if confs else 0.0
-
 
 def norm_time(txt):
     s = str(txt).strip()
@@ -160,13 +159,11 @@ def norm_time(txt):
         return f"{digits[-4:-2]}:{digits[-2:]}"
     return s
 
-
 def clean_sap(txt):
     s = str(txt).upper()
     trans = str.maketrans({"O":"0", "I":"1", "L":"1", "S":"5", "B":"8", "G":"6", "Z":"2"})
     s = s.translate(trans)
     return re.sub(r"\D", "", s)
-
 
 def clean_word(txt):
     s = str(txt).strip().upper()
@@ -174,13 +171,11 @@ def clean_word(txt):
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
-
 def is_valid_time(value):
     if not isinstance(value, str) or not re.match(r"^\d{2}:\d{2}$", value):
         return False
     hh, mm = map(int, value.split(":"))
     return 0 <= hh <= 23 and 0 <= mm <= 59
-
 
 def minutes(value):
     if not is_valid_time(value):
@@ -188,15 +183,14 @@ def minutes(value):
     hh, mm = map(int, value.split(":"))
     return hh * 60 + mm
 
-
 def evaluate_row(row, cell_conf, min_cell_conf, min_row_conf):
-    """Return status and reasons for manual control."""
     reasons = []
     suspect_cells = []
 
+    # ZMĚNA: SAP zakázka musí mít přesně 10 číslic.
     if row.get("zakazka"):
-        if not re.match(r"^\d{9,12}$", str(row["zakazka"])):
-            reasons.append("SAP číslo nemá očekávanou délku 9-12 číslic")
+        if not re.match(r"^\d{10}$", str(row["zakazka"])):
+            reasons.append("SAP číslo musí mít přesně 10 číslic")
             suspect_cells.append("zakazka")
     else:
         reasons.append("chybí SAP číslo")
@@ -226,7 +220,6 @@ def evaluate_row(row, cell_conf, min_cell_conf, min_row_conf):
         reasons.append("KONEC je dříve než START")
         suspect_cells.extend(["start", "konec"])
 
-    # low confidence per important cell
     for c in ["zakazka", "zakaznik", "balic", "start", "konec"]:
         conf = cell_conf.get(c, 0.0)
         if row.get(c, "") and conf < min_cell_conf:
@@ -242,15 +235,16 @@ def evaluate_row(row, cell_conf, min_cell_conf, min_row_conf):
         return "OK", "", ""
     return "ZKONTROLOVAT", "; ".join(reasons), ",".join(suspect_cells)
 
-
+# -----------------------------
+# Extraction
+# -----------------------------
 def extract_form(img_bgr, ocr_func, settings):
     warped = auto_warp_document(img_bgr) if settings["auto_warp"] else cv2.resize(img_bgr, (1400, 2000))
 
-    boxes = {"datum": settings["datum_box"], "smena": settings["smena_box"], "zona": settings["zona_box"]}
     header = {}
-    for key, box in boxes.items():
+    for key, box in {"datum": settings["datum_box"], "smena": settings["smena_box"], "zona": settings["zona_box"]}.items():
         cell = prep_cell(crop_norm(warped, box, pad=6), settings["upscale"])
-        txt, conf = ocr_func(cell, None)
+        txt, _ = ocr_func(cell, None)
         header[key] = clean_word(txt)
 
     t_left, t_top, t_right, t_bottom = settings["table_box"]
@@ -258,9 +252,9 @@ def extract_form(img_bgr, ocr_func, settings):
     data_top = settings["data_top"]
     rows = settings["rows"]
     row_h = (t_bottom - data_top) / rows
-
-    extracted = []
     cols = ["zakazka", "zakaznik", "balic", "start", "konec", "podpis"]
+    extracted = []
+
     for r in range(rows):
         y1 = data_top + r * row_h
         y2 = data_top + (r + 1) * row_h
@@ -307,8 +301,8 @@ def extract_form(img_bgr, ocr_func, settings):
 
         if any(row.get(c, "") for c in ["zakazka", "zakaznik", "balic", "start", "konec"]):
             extracted.append(row)
-    return warped, header, extracted
 
+    return warped, header, extracted
 
 def iter_uploaded_files(uploaded):
     files = []
@@ -324,14 +318,12 @@ def iter_uploaded_files(uploaded):
             files.append((name, data))
     return files
 
-
-def format_excel(writer, df):
+def format_excel(writer):
     wb = writer.book
     red = PatternFill("solid", fgColor="FFC7CE")
     yellow = PatternFill("solid", fgColor="FFF2CC")
     green = PatternFill("solid", fgColor="C6EFCE")
     header_fill = PatternFill("solid", fgColor="D9EAF7")
-
     for ws in wb.worksheets:
         ws.freeze_panes = "A2"
         for cell in ws[1]:
@@ -340,35 +332,35 @@ def format_excel(writer, df):
             cell.alignment = Alignment(horizontal="center")
         for col in ws.columns:
             max_len = max(len(str(c.value)) if c.value is not None else 0 for c in col)
-            ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 2, 10), 45)
+            ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 2, 10), 50)
 
+    if "data" not in wb.sheetnames:
+        return
     ws = wb["data"]
     headers = [c.value for c in ws[1]]
     idx = {name: i + 1 for i, name in enumerate(headers)}
     important = ["zakazka", "zakaznik", "balic", "start", "konec"]
-
     for row_num in range(2, ws.max_row + 1):
         status = ws.cell(row_num, idx.get("kontrola", 1)).value if "kontrola" in idx else ""
         suspected = ws.cell(row_num, idx.get("podezrele_bunky", 1)).value if "podezrele_bunky" in idx else ""
         suspected_set = set(str(suspected).split(",")) if suspected else set()
-
         if status == "ZKONTROLOVAT":
             for col_num in range(1, ws.max_column + 1):
                 ws.cell(row_num, col_num).fill = yellow
             ws.cell(row_num, idx["kontrola"]).fill = red
         else:
             ws.cell(row_num, idx["kontrola"]).fill = green
-
         for c in important:
             if c in suspected_set and c in idx:
                 ws.cell(row_num, idx[c]).fill = red
 
 # -----------------------------
-# Sidebar settings
+# UI
 # -----------------------------
 st.sidebar.header("Nastavení")
 backend = st.sidebar.selectbox("OCR engine", ["EasyOCR", "PaddleOCR"], index=0)
-use_gpu = st.sidebar.checkbox("Použít GPU, pokud je dostupné", value=True)
+st.sidebar.caption("Na Streamlit Cloud doporučuji EasyOCR. PaddleOCR raději lokálně.")
+use_gpu = st.sidebar.checkbox("Použít GPU, pokud je dostupné", value=False)
 auto_warp = st.sidebar.checkbox("Automaticky narovnat formulář", value=True)
 read_signature = st.sidebar.checkbox("Číst sloupec Podpis TL", value=False)
 upscale = st.sidebar.slider("Zvětšení buněk před OCR", 1, 4, 2)
@@ -376,8 +368,6 @@ min_row_conf = st.sidebar.slider("Minimální jistota celého řádku", 0.0, 1.0
 min_cell_conf = st.sidebar.slider("Minimální jistota jednotlivé buňky", 0.0, 1.0, 0.35, 0.05)
 
 st.sidebar.subheader("Ladění šablony")
-st.sidebar.caption("Výchozí hodnoty jsou nastavené podle zaslaných fotek. Pokud výřez nesedí, uprav procenta.")
-
 def slider_pair(label, default):
     return st.sidebar.slider(label, 0.0, 1.0, default, 0.005)
 
@@ -410,7 +400,7 @@ uploaded = st.file_uploader(
 )
 
 if not uploaded:
-    st.info("Nahraj ZIP nebo více fotek. Aplikace vytvoří jeden Excel se všemi řádky a označením nejistých položek.")
+    st.info("Nahraj ZIP nebo více fotek. Aplikace vytvoří Excel a označí nejisté řádky.")
     st.stop()
 
 files = iter_uploaded_files(uploaded)
@@ -427,23 +417,22 @@ if st.button("Spustit zpracování", type="primary"):
     all_rows = []
     previews = []
     progress = st.progress(0)
-    status = st.empty()
+    status_box = st.empty()
 
     for idx_file, (fname, data) in enumerate(files):
-        status.write(f"Zpracovávám: {fname}")
+        status_box.write(f"Zpracovávám: {fname}")
         try:
             img = Image.open(io.BytesIO(data))
             img_bgr = pil_to_cv(img)
             warped, header, rows = extract_form(img_bgr, ocr_func, settings)
             for row in rows:
-                row_out = {
+                all_rows.append({
                     "soubor": fname,
                     "datum": header.get("datum", ""),
                     "smena": header.get("smena", ""),
                     "zona": header.get("zona", ""),
                     **row,
-                }
-                all_rows.append(row_out)
+                })
             if len(previews) < 3:
                 previews.append((fname, cv_to_pil(warped)))
         except Exception as e:
@@ -459,7 +448,10 @@ if st.button("Spustit zpracování", type="primary"):
     df = df[[c for c in preferred_cols if c in df.columns] + [c for c in df.columns if c not in preferred_cols]]
 
     pocet_kontrola = int((df.get("kontrola", pd.Series(dtype=str)) == "ZKONTROLOVAT").sum()) if not df.empty else 0
-    st.warning(f"Řádků ke kontrole: {pocet_kontrola} z {len(df)}") if pocet_kontrola else st.success("Žádné řádky nebyly označené ke kontrole.")
+    if pocet_kontrola:
+        st.warning(f"Řádků ke kontrole: {pocet_kontrola} z {len(df)}")
+    else:
+        st.success("Žádné řádky nebyly označené ke kontrole.")
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -471,15 +463,12 @@ if st.button("Spustit zpracování", type="primary"):
             "pocet_souboru": len(files),
             "pocet_radku": len(df),
             "radku_ke_kontrole": pocet_kontrola,
-            "min_jistota_radku": min_row_conf,
-            "min_jistota_bunky": min_cell_conf,
+            "validace_sap": "přesně 10 číslic",
             "poznamka": "Žlutý řádek = zkontrolovat. Červená buňka = konkrétní podezřelá hodnota."
         }])
         meta.to_excel(writer, sheet_name="info", index=False)
-        format_excel(writer, df)
+        format_excel(writer)
     output.seek(0)
-
-    st.success(f"Hotovo. Vytěženo řádků: {len(df)}")
 
     def highlight_uncertain(row):
         if row.get("kontrola") == "ZKONTROLOVAT":
@@ -490,7 +479,7 @@ if st.button("Spustit zpracování", type="primary"):
     st.download_button(
         "Stáhnout Excel s označenými nejistými řádky",
         data=output,
-        file_name="vykaz_baleni_ocr_oznacene.xlsx",
+        file_name="vykaz_baleni_ocr_sap_10_cislic.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
