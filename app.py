@@ -1,5 +1,6 @@
 
 import base64, io, json, re, time, zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import pandas as pd
 import streamlit as st
@@ -11,7 +12,7 @@ try:
 except Exception:
     repair_json = None
 
-APP_VERSION = "v6_shift_date_and_23_rows"
+APP_VERSION = "v8_batch_eta_partial_download"
 ALLOWED_DELIVERY_PREFIXES = ("494", "334", "434", "404", "344")
 ALLOWED_SMENY = ("MATI", "VEVERKOVÁ")
 EXPECTED_ROWS_PER_IMAGE = 23
@@ -248,55 +249,204 @@ st.sidebar.header('Zpracování')
 detail=st.sidebar.selectbox('Detail obrázku', ['high','auto','low'], index=0)
 max_side=st.sidebar.slider('Max. delší strana obrázku', 1200, 3000, 2200, 100)
 limit=st.sidebar.number_input('Limit souborů pro test', min_value=0, value=1)
-show_raw=st.sidebar.checkbox('Uložit raw odpověď modelu do Excelu', value=True)
+max_workers=st.sidebar.slider('Paralelní zpracování - počet souběžných fotek', 1, 10, 4, help='Vyšší hodnota zrychlí běh, ale může narazit na rate limit v Azure. Začni 3-4.')
+batch_size=st.sidebar.slider('Velikost dávky před možností stažení / pauzy', 1, 50, 10, help='Aplikace zpracuje vždy tuto dávku a potom umožní stáhnout průběžný XLSX nebo pokračovat.')
+show_raw=st.sidebar.checkbox('Uložit raw odpověď modelu do Excelu', value=False)
 
 st.write(f"**Verze aplikace:** `{APP_VERSION}`")
-uploads=st.file_uploader('Nahraj ZIP nebo obrázky', type=['zip','jpg','jpeg','png','webp','bmp','tif','tiff'], accept_multiple_files=True)
-if not uploads: st.stop()
-files=iter_files(uploads)
-if limit and limit>0: files=files[:int(limit)]
-st.write(f'Nalezeno souborů: **{len(files)}**')
 
-if st.button('Spustit extrakci', type='primary'):
-    if not endpoint or not api_key or not model:
-        st.error('Vyplň endpoint, API key a deployment/model name.'); st.stop()
-    client=OpenAI(base_url=endpoint.rstrip('/'), api_key=api_key)
-    rows=[]; errors=[]; raw_rows=[]; prog=st.progress(0); status=st.empty()
-    for i,(fname,b) in enumerate(files):
-        status.write(f'Zpracovávám {i+1}/{len(files)}: {fname}')
-        try:
-            result, raw, method=analyze(client, model, fname, b, detail, max_side)
-            if show_raw: raw_rows.append({'soubor': fname, 'parse_method': method, 'raw_response': raw})
-            datum_norm, smena_norm, header_reasons = validate_header(result.get('datum',''), result.get('smena',''))
-            extracted_rows = result.get('rows',[]) or []
-            if len(extracted_rows) < EXPECTED_ROWS_PER_IMAGE:
-                header_reasons.append(f'model vrátil pouze {len(extracted_rows)} řádků z očekávaných 23; zkontrolovat chybějící řádky')
-            for row in extracted_rows:
-                sap,start,konec,reasons=validate(row)
-                reasons = sorted(set(list(reasons) + list(header_reasons)))
-                rows.append({
-                    'soubor':fname,'datum':datum_norm,'smena':smena_norm,'zona':str(result.get('zona','')).strip().upper(),
-                    'radek':row.get('radek',''),'zakazka_sap':sap,'zakaznik':str(row.get('zakaznik','')).strip().upper(),'balic':str(row.get('balic','')).strip().upper(),'start':start,'konec':konec,
-                    'confidence':row.get('confidence',''),'document_confidence':result.get('document_confidence',''),
-                    'kontrola':'ZKONTROLOVAT' if reasons or row.get('needs_review') else 'OK','duvod_kontroly':'; '.join(reasons),'model_reason':row.get('reason',''), 'parse_method': method
-                })
-        except Exception as e:
-            errors.append({'soubor':fname,'chyba':str(e)})
-            rows.append({'soubor':fname,'kontrola':'ZKONTROLOVAT','duvod_kontroly':'API/JSON chyba: '+str(e)})
-        prog.progress((i+1)/len(files)); time.sleep(0.2)
-    df=pd.DataFrame(rows)
-    preferred=['soubor','datum','smena','zona','radek','zakazka_sap','zakaznik','balic','start','konec','confidence','document_confidence','kontrola','duvod_kontroly','model_reason','parse_method']
-    if not df.empty: df=df[[c for c in preferred if c in df.columns]+[c for c in df.columns if c not in preferred]]
-    review=int((df.get('kontrola', pd.Series(dtype=str))=='ZKONTROLOVAT').sum()) if not df.empty else 0
-    st.warning(f'Řádků ke kontrole: {review} z {len(df)}') if review else st.success('Žádné řádky nebyly označené ke kontrole.')
-    st.dataframe(df, use_container_width=True, height=450)
+
+def build_excel_bytes(df, errors, raw_rows, meta):
     out=io.BytesIO()
     with pd.ExcelWriter(out, engine='openpyxl') as writer:
         df.to_excel(writer, sheet_name='data', index=False)
-        if not df.empty and 'kontrola' in df: df[df['kontrola']=='ZKONTROLOVAT'].to_excel(writer, sheet_name='ke_kontrole', index=False)
+        if not df.empty and 'kontrola' in df:
+            df[df['kontrola']=='ZKONTROLOVAT'].to_excel(writer, sheet_name='ke_kontrole', index=False)
         pd.DataFrame(errors).to_excel(writer, sheet_name='chyby_api', index=False)
-        if show_raw: pd.DataFrame(raw_rows).to_excel(writer, sheet_name='raw_model_response', index=False)
-        pd.DataFrame([{'app_version': APP_VERSION, 'model': model, 'endpoint': endpoint, 'pocet_souboru': len(files), 'radku': len(df), 'radku_ke_kontrole': review}]).to_excel(writer, sheet_name='info', index=False)
+        if raw_rows:
+            pd.DataFrame(raw_rows).to_excel(writer, sheet_name='raw_model_response', index=False)
+        pd.DataFrame([meta]).to_excel(writer, sheet_name='info', index=False)
         format_excel(writer)
     out.seek(0)
-    st.download_button('Stáhnout XLSX', out, file_name='vykaz_baleni_foundry_v4_retry.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    return out
+
+def rows_to_df(rows):
+    df=pd.DataFrame(rows)
+    preferred=['soubor','datum','smena','zona','radek','zakazka_sap','zakaznik','balic','start','konec','confidence','document_confidence','kontrola','duvod_kontroly','model_reason','parse_method']
+    if not df.empty:
+        df=df[[c for c in preferred if c in df.columns]+[c for c in df.columns if c not in preferred]]
+        if 'soubor' in df.columns and 'radek' in df.columns:
+            df=df.sort_values(['soubor','radek'], kind='stable')
+    return df
+
+def format_duration(seconds):
+    seconds=max(0, int(seconds or 0))
+    h=seconds//3600
+    m=(seconds%3600)//60
+    s=seconds%60
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+def process_one_file(item, endpoint, api_key, model, detail, max_side, show_raw):
+    fname, b = item
+    local_client = OpenAI(base_url=endpoint.rstrip('/'), api_key=api_key)
+    local_rows=[]; local_errors=[]; local_raw=[]
+    try:
+        result, raw, method = analyze(local_client, model, fname, b, detail, max_side)
+        if show_raw:
+            local_raw.append({'soubor': fname, 'parse_method': method, 'raw_response': raw})
+        datum_norm, smena_norm, header_reasons = validate_header(result.get('datum',''), result.get('smena',''))
+        extracted_rows = result.get('rows',[]) or []
+        if len(extracted_rows) < EXPECTED_ROWS_PER_IMAGE:
+            header_reasons.append(f'model vrátil pouze {len(extracted_rows)} řádků z očekávaných 23; zkontrolovat chybějící řádky')
+        for row in extracted_rows:
+            sap,start,konec,reasons=validate(row)
+            reasons = sorted(set(list(reasons) + list(header_reasons)))
+            local_rows.append({
+                'soubor':fname,'datum':datum_norm,'smena':smena_norm,'zona':str(result.get('zona','')).strip().upper(),
+                'radek':row.get('radek',''),'zakazka_sap':sap,'zakaznik':str(row.get('zakaznik','')).strip().upper(),'balic':str(row.get('balic','')).strip().upper(),'start':start,'konec':konec,
+                'confidence':row.get('confidence',''),'document_confidence':result.get('document_confidence',''),
+                'kontrola':'ZKONTROLOVAT' if reasons or row.get('needs_review') else 'OK','duvod_kontroly':'; '.join(reasons),'model_reason':row.get('reason',''), 'parse_method': method
+            })
+    except Exception as e:
+        local_errors.append({'soubor':fname,'chyba':str(e)})
+        local_rows.append({'soubor':fname,'kontrola':'ZKONTROLOVAT','duvod_kontroly':'API/JSON chyba: '+str(e)})
+    return fname, local_rows, local_errors, local_raw
+
+st.write(f"**Verze aplikace:** `{APP_VERSION}`")
+st.info('Nově: aplikace zpracovává po dávkách. Po každé dávce můžeš stáhnout průběžný XLSX nebo pokračovat. Během běhu se zobrazuje uplynulý čas a orientační ETA.')
+
+uploads=st.file_uploader('Nahraj ZIP nebo obrázky', type=['zip','jpg','jpeg','png','webp','bmp','tif','tiff'], accept_multiple_files=True)
+
+# Initialize containers in session state
+for key, default in {
+    'job_files': [],
+    'job_rows': [],
+    'job_errors': [],
+    'job_raw_rows': [],
+    'job_index': 0,
+    'job_started_at': None,
+    'job_endpoint': '',
+    'job_model': '',
+    'job_done': False,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key]=default
+
+if uploads:
+    candidate_files=iter_files(uploads)
+    if limit and limit>0:
+        candidate_files=candidate_files[:int(limit)]
+    st.write(f'Nahráno / nalezeno souborů: **{len(candidate_files)}**')
+else:
+    candidate_files=[]
+
+col_a, col_b, col_c = st.columns(3)
+with col_a:
+    start_job = st.button('Nový běh / resetovat a připravit soubory', type='primary')
+with col_b:
+    process_batch_btn = st.button('Zpracovat další dávku')
+with col_c:
+    reset_btn = st.button('Vymazat průběžné výsledky')
+
+if reset_btn:
+    for key in ['job_files','job_rows','job_errors','job_raw_rows']:
+        st.session_state[key]=[]
+    st.session_state.job_index=0
+    st.session_state.job_started_at=None
+    st.session_state.job_done=False
+    st.success('Průběžné výsledky byly vymazány.')
+
+if start_job:
+    if not candidate_files:
+        st.error('Nejdřív nahraj ZIP nebo obrázky.')
+        st.stop()
+    if not endpoint or not api_key or not model:
+        st.error('Vyplň endpoint, API key a deployment/model name.')
+        st.stop()
+    st.session_state.job_files=candidate_files
+    st.session_state.job_rows=[]
+    st.session_state.job_errors=[]
+    st.session_state.job_raw_rows=[]
+    st.session_state.job_index=0
+    st.session_state.job_started_at=time.time()
+    st.session_state.job_endpoint=endpoint
+    st.session_state.job_model=model
+    st.session_state.job_done=False
+    st.success(f'Běh připraven: {len(candidate_files)} souborů. Klikni na „Zpracovat další dávku“.')
+
+# Display current progress and partial download
+files=st.session_state.job_files
+total=len(files)
+completed=st.session_state.job_index
+if total:
+    elapsed=(time.time() - st.session_state.job_started_at) if st.session_state.job_started_at else 0
+    avg=elapsed/completed if completed else None
+    remaining=(total-completed)*avg if avg else None
+    st.progress(completed/max(1,total))
+    st.write(f"**Hotovo souborů:** {completed}/{total}  |  **Uplynulo:** {format_duration(elapsed)}  |  **Odhad zbývá:** {format_duration(remaining) if remaining is not None else 'počítám po první dokončené dávce'}")
+
+    partial_df=rows_to_df(st.session_state.job_rows)
+    if not partial_df.empty:
+        review=int((partial_df.get('kontrola', pd.Series(dtype=str))=='ZKONTROLOVAT').sum()) if 'kontrola' in partial_df else 0
+        st.write(f"**Průběžně vytěženo řádků:** {len(partial_df)} | **Ke kontrole:** {review}")
+        st.dataframe(partial_df.tail(50), use_container_width=True, height=330)
+        meta={'app_version': APP_VERSION, 'model': st.session_state.job_model, 'endpoint': st.session_state.job_endpoint, 'pocet_souboru': total, 'zpracovano_souboru': completed, 'radku': len(partial_df), 'radku_ke_kontrole': review, 'elapsed': format_duration(elapsed), 'status': 'partial' if completed < total else 'complete'}
+        xlsx=build_excel_bytes(partial_df, st.session_state.job_errors, st.session_state.job_raw_rows, meta)
+        st.download_button('Stáhnout průběžný XLSX', xlsx, file_name='vykaz_baleni_prubezny.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+if process_batch_btn:
+    if not endpoint or not api_key or not model:
+        st.error('Vyplň endpoint, API key a deployment/model name.')
+        st.stop()
+    if not st.session_state.job_files:
+        st.error('Nejdřív klikni na „Nový běh / resetovat a připravit soubory“.')
+        st.stop()
+    if st.session_state.job_started_at is None:
+        st.session_state.job_started_at=time.time()
+
+    start_idx=st.session_state.job_index
+    end_idx=min(start_idx+int(batch_size), len(st.session_state.job_files))
+    batch=st.session_state.job_files[start_idx:end_idx]
+    if not batch:
+        st.success('Všechny soubory už jsou zpracované.')
+        st.session_state.job_done=True
+        st.stop()
+
+    prog=st.progress(start_idx/max(1,total))
+    status=st.empty()
+    batch_completed=0
+    batch_started=time.time()
+    status.write(f'Zpracovávám dávku {start_idx+1} až {end_idx} z {total}; paralelně: {max_workers}')
+
+    with ThreadPoolExecutor(max_workers=int(max_workers)) as executor:
+        future_map={executor.submit(process_one_file, item, endpoint, api_key, model, detail, max_side, show_raw): item[0] for item in batch}
+        for fut in as_completed(future_map):
+            fname=future_map[fut]
+            try:
+                _, r, e, rr = fut.result()
+                st.session_state.job_rows.extend(r)
+                st.session_state.job_errors.extend(e)
+                st.session_state.job_raw_rows.extend(rr)
+            except Exception as e:
+                st.session_state.job_errors.append({'soubor': fname, 'chyba': str(e)})
+                st.session_state.job_rows.append({'soubor': fname, 'kontrola': 'ZKONTROLOVAT', 'duvod_kontroly': 'Neočekávaná chyba threadu: '+str(e)})
+
+            batch_completed += 1
+            st.session_state.job_index += 1
+            done=st.session_state.job_index
+            elapsed=time.time()-st.session_state.job_started_at
+            avg=elapsed/max(1,done)
+            remain=(total-done)*avg
+            prog.progress(done/max(1,total))
+            status.write(f'Hotovo {done}/{total}. Uplynulo: {format_duration(elapsed)}. Odhad zbývá: {format_duration(remain)}. Poslední: {fname}')
+
+    if st.session_state.job_index >= total:
+        st.session_state.job_done=True
+        st.success('Hotovo: zpracovány všechny soubory. Níže stáhni finální XLSX.')
+    else:
+        st.warning('Dávka hotová. Můžeš stáhnout průběžný XLSX nebo pokračovat další dávkou.')
+    st.rerun()
