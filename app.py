@@ -11,7 +11,8 @@ try:
 except Exception:
     repair_json = None
 
-APP_VERSION = "v4_json_repair_and_retry"
+APP_VERSION = "v5_delivery_prefix_validation"
+ALLOWED_DELIVERY_PREFIXES = ("494", "334", "434", "404", "344")
 
 st.set_page_config(page_title="Výkaz balení → Excel", layout="wide")
 st.title("Výkaz balení → Excel přes Azure AI Foundry Responses API")
@@ -21,7 +22,7 @@ SYSTEM_PROMPT = """Jsi extrakční systém. Tvůj výstup MUSÍ být pouze jeden
 Žádný markdown, žádné komentáře, žádný text před ani za JSONem.
 Čti český skladový formulář VÝKAZ BALENÍ.
 Časy převáděj do HH:MM. Příklady: 13⁵⁰ = 13:50, 14⁰⁵ = 14:05.
-SAP zakázka má vždy přesně 10 číslic.
+SAP zakázka / delivery má vždy přesně 10 číslic a začíná pouze jedním z prefixů: 494, 334, 434, 404, 344.
 Pokud si nejsi jistý, nastav needs_review=true a napiš krátký důvod.
 Ve string hodnotách nepoužívej neupravené uvozovky; pokud jsou ve zdroji uvozovky, vynech je.
 Podpis TL ignoruj."""
@@ -49,7 +50,7 @@ USER_PROMPT = """Vrať pouze validní JSON přesně v tomto tvaru:
 
 Pravidla:
 - Prázdné řádky nevracej.
-- SAP musí být přesně 10 číslic.
+- SAP / delivery musí být přesně 10 číslic a musí začínat prefixem 494, 334, 434, 404 nebo 344.
 - START a KONEC musí být HH:MM.
 - Pokud je údaj nejistý, needs_review=true.
 - JSON musí jít zpracovat funkcí json.loads v Pythonu.
@@ -154,6 +155,7 @@ def validate(row):
     sap=re.sub(r'\D','',str(row.get('zakazka_sap','')))
     start=norm_time(row.get('start','')); konec=norm_time(row.get('konec',''))
     if not re.match(r'^\d{10}$', sap): reasons.append('SAP číslo musí mít přesně 10 číslic')
+    elif not sap.startswith(ALLOWED_DELIVERY_PREFIXES): reasons.append('SAP/delivery musí začínat 494, 334, 434, 404 nebo 344')
     if not str(row.get('zakaznik','')).strip(): reasons.append('chybí zákazník')
     if not valid_time(start): reasons.append('START není ve formátu HH:MM')
     if not valid_time(konec): reasons.append('KONEC není ve formátu HH:MM')
